@@ -126,11 +126,6 @@ func newDiscoveryHarness(t *testing.T) *brokerHarness {
 	}, WithDiscoveryToolsEnabled(true))
 }
 
-func (h *brokerHarness) isTerminated(sid string) bool {
-	_, ok := h.terminated.Load(sid)
-	return ok
-}
-
 func (h *brokerHarness) do(t *testing.T, method, sessionID, body string, hdr map[string]string) compatResponse {
 	t.Helper()
 	var rdr io.Reader

@@ -62,10 +62,9 @@ func TestSessionResurrection_DeleteClosesAndEvicts(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, res.status)
 
 	require.Eventually(t, func() bool {
-		_, terminated := h.terminated.Load(sid)
-		return h.liveSize() == 0 && poolSize(h.b) == 0 && terminated
+		return h.liveSize() == 0 && poolSize(h.b) == 0
 	}, 5*time.Second, 20*time.Millisecond,
-		"DELETE must close the resurrected session and fire pool eviction and terminator")
+		"DELETE must close the resurrected session and evict its local pool entries")
 
 	// the JWT is still valid, so continued use resurrects again (parity
 	// with stateless validation on main)
@@ -120,10 +119,9 @@ func TestSessionResurrection_IdleEvictionInvisible_SDKSession(t *testing.T) {
 	seedUserSession(t, h.b, srv, sid)
 	require.Equal(t, 1, poolSize(h.b))
 
-	// no client requests: the SDK timeout closes the session and the full
-	// cleanup chain fires (pool eviction, terminator)
+	// the SDK timeout closes the session and evicts its local pool entries
 	require.Eventually(t, func() bool {
-		return poolSize(h.b) == 0 && h.isTerminated(sid)
+		return poolSize(h.b) == 0
 	}, 5*time.Second, 20*time.Millisecond,
 		"idle timeout must fire session-end cleanup")
 
@@ -145,7 +143,7 @@ func TestSessionResurrection_IdleEvictionInvisible_ResurrectedSession(t *testing
 	require.Equal(t, 1, h.liveSize())
 
 	require.Eventually(t, func() bool {
-		return h.liveSize() == 0 && h.isTerminated(sid)
+		return h.liveSize() == 0
 	}, 5*time.Second, 20*time.Millisecond,
 		"wrapper idle timer must close the session and fire cleanup")
 

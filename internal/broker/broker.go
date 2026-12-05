@@ -169,7 +169,7 @@ type mcpBrokerImpl struct {
 	// sessionValidator validates session tokens; returns (isInvalid, error)
 	sessionValidator func(token string) (bool, error)
 
-	// sessionTerminator cleans up backend session cache on session end
+	// sessionTerminator clears shared session state on explicit DELETE
 	sessionTerminator func(sessionID string) (bool, error)
 
 	// serverVersions maps upstream server ID to supported protocol versions
@@ -273,7 +273,7 @@ func WithSessionValidator(v func(string) (bool, error)) Option {
 	}
 }
 
-// WithSessionTerminator sets the function called when a session ends
+// WithSessionTerminator sets the function called on explicit session DELETE.
 func WithSessionTerminator(t func(string) (bool, error)) Option {
 	return func(mb *mcpBrokerImpl) {
 		mb.sessionTerminator = t
@@ -329,7 +329,7 @@ func NewBroker(logger *slog.Logger, opts ...Option) MCPBroker {
 			mcpBkr.logger.Debug("gateway client session connected", "gatewaySessionID", internaljwt.LogSafeSessionID(sessionID))
 			go func() {
 				_ = req.Session.Wait()
-				mcpBkr.onGatewaySessionEnd(sessionID)
+				mcpBkr.onBrokerSessionClose(sessionID)
 			}()
 		},
 		Capabilities: &mcp.ServerCapabilities{
@@ -369,22 +369,14 @@ func NewBroker(logger *slog.Logger, opts ...Option) MCPBroker {
 	return mcpBkr
 }
 
-// onGatewaySessionEnd releases all per-session state once the SDK session
-// terminates: scope entries, pooled upstream client sessions and cached
-// backend session IDs.
-func (m *mcpBrokerImpl) onGatewaySessionEnd(sessionID string) {
-	m.logger.Debug("gateway client session unregistered", "gatewaySessionID", internaljwt.LogSafeSessionID(sessionID))
+// onBrokerSessionClose releases pod-local state when the SDK session closes.
+// another replica or the router may still be serving this gateway session.
+func (m *mcpBrokerImpl) onBrokerSessionClose(sessionID string) {
+	m.logger.Debug("broker client session closed", "gatewaySessionID", internaljwt.LogSafeSessionID(sessionID))
 	if m.scopeStore != nil {
 		m.scopeStore.deleteScope(sessionID)
 	}
-	m.evictUserSessions(sessionID)
-	if m.sessionTerminator != nil {
-		// the wired terminator (JWTManager.Terminate) bounds its own cache
-		// deletion, so no watchdog is needed here
-		if _, err := m.sessionTerminator(sessionID); err != nil {
-			m.logger.Error("session termination failed", "sessionID", internaljwt.LogSafeSessionID(sessionID), "error", err)
-		}
-	}
+	m.evictUserSessions(sessionID, false)
 }
 
 // tracingMiddleware wraps each request in a span (replaces the old

@@ -43,13 +43,17 @@ func userSessionKey(gatewaySessionID, serverName string) string {
 
 // cachedUserSession holds a reusable upstream client session for a specific
 // user + server combination. the session is kept alive across tools/list
-// calls and closed on ListTools error, gateway session end or broker
-// shutdown. headers are resolved per request from the holder so a client
+// calls. headers are resolved per request from the holder so a client
 // that refreshes its token mid-session always reaches the upstream with
 // the current one, as mark3labs did by connecting fresh per fetch.
 type cachedUserSession struct {
 	session *mcp.ClientSession
 	headers atomic.Pointer[map[string]string]
+
+	lifetimeMu sync.Mutex
+	// expiry is set when routing starts using this upstream session.
+	expiry *time.Timer
+	closed bool
 }
 
 // FetchUserSpecificTools fetches tools from servers that need per-request
@@ -151,25 +155,13 @@ func (broker *mcpBrokerImpl) fetchToolsStateful(ctx context.Context, srv userSpe
 		return nil, err
 	}
 
-	// cache the upstream session ID for reuse by tools/call routing
-	if broker.sessionCache != nil {
-		sessionID := tools.sessionID
-		if sessionID != "" {
-			ttl := gatewaySessionTTL(gatewaySessionID)
-			if ttl > 0 {
-				if _, storeErr := broker.sessionCache.AddSession(ctx, gatewaySessionID, srv.name, sessionID, ttl); storeErr != nil {
-					broker.logger.Error("failed to cache user-specific session", "server", srv.name, "error", storeErr)
-				}
-			}
-		}
-	}
-
+	broker.publishUserSession(ctx, gatewaySessionID, srv.name, tools.upstream)
 	return tools.tools, nil
 }
 
 type fetchResult struct {
-	tools     []mcp.Tool
-	sessionID string
+	tools    []mcp.Tool
+	upstream *cachedUserSession
 }
 
 func (broker *mcpBrokerImpl) doFetchTools(ctx context.Context, srv userSpecificServer, userHeaders map[string]string, gatewaySessionID string) (result *fetchResult, retErr error) {
@@ -191,28 +183,29 @@ func (broker *mcpBrokerImpl) doFetchTools(ctx context.Context, srv userSpecificS
 	fetchCtx, cancel := context.WithTimeout(ctx, broker.userSpecificFetchTimeout)
 	defer cancel()
 
-	session, err := broker.getOrCreateUserSession(fetchCtx, srv, userHeaders, gatewaySessionID)
+	cached, err := broker.getOrCreateUserSession(fetchCtx, srv, userHeaders, gatewaySessionID)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
 
-	toolsResult, err := broker.listAllUserTools(fetchCtx, session)
+	toolsResult, err := broker.listAllUserTools(fetchCtx, cached.session)
 	if err != nil && !errors.Is(err, upstream.ErrPageLimitExceeded) {
 		// stale session; evict and retry once. page-limit errors are a
 		// property of the upstream listing, not the session: a reconnect
 		// would only repeat the same capped walk
-		broker.evictUserSession(gatewaySessionID, srv.name)
-		session, err = broker.getOrCreateUserSession(fetchCtx, srv, userHeaders, gatewaySessionID)
+		key := userSessionKey(gatewaySessionID, srv.name)
+		broker.closeUserSession(key, cached)
+		cached, err = broker.getOrCreateUserSession(fetchCtx, srv, userHeaders, gatewaySessionID)
 		if err != nil {
 			return nil, fmt.Errorf("reconnect: %w", err)
 		}
-		toolsResult, err = broker.listAllUserTools(fetchCtx, session)
+		toolsResult, err = broker.listAllUserTools(fetchCtx, cached.session)
 		if err != nil {
 			// a page-limit failure describes the upstream listing shape,
 			// not the replacement session: evicting it would close a valid
 			// session and make the next request repeat the same capped walk
 			if !errors.Is(err, upstream.ErrPageLimitExceeded) {
-				broker.evictUserSession(gatewaySessionID, srv.name)
+				broker.closeUserSession(key, cached)
 			}
 			return nil, fmt.Errorf("list tools: %w", err)
 		}
@@ -247,7 +240,7 @@ func (broker *mcpBrokerImpl) doFetchTools(ctx context.Context, srv userSpecificS
 		}
 	}
 
-	return &fetchResult{tools: validTools, sessionID: session.ID()}, nil
+	return &fetchResult{tools: validTools, upstream: cached}, nil
 }
 
 // fetchToolsStateless creates a fresh connection, lists tools, and closes
@@ -361,13 +354,13 @@ func (broker *mcpBrokerImpl) listAllUserTools(ctx context.Context, session *mcp.
 // one. the session is kept alive in the pool for reuse by subsequent calls;
 // the caller's current headers replace the pooled ones on every call so
 // reuse never pins a stale Authorization.
-func (broker *mcpBrokerImpl) getOrCreateUserSession(ctx context.Context, srv userSpecificServer, userHeaders map[string]string, gatewaySessionID string) (*mcp.ClientSession, error) {
+func (broker *mcpBrokerImpl) getOrCreateUserSession(ctx context.Context, srv userSpecificServer, userHeaders map[string]string, gatewaySessionID string) (*cachedUserSession, error) {
 	key := userSessionKey(gatewaySessionID, srv.name)
 
 	if val, ok := broker.userSessionPool.Load(key); ok {
 		cached := val.(*cachedUserSession)
 		cached.headers.Store(&userHeaders)
-		return cached.session, nil
+		return cached, nil
 	}
 
 	cached := &cachedUserSession{}
@@ -408,24 +401,47 @@ func (broker *mcpBrokerImpl) getOrCreateUserSession(ctx context.Context, srv use
 		_ = session.Close()
 		winner := existing.(*cachedUserSession)
 		winner.headers.Store(&userHeaders)
-		return winner.session, nil
+		return winner, nil
 	}
 
-	return session, nil
+	return cached, nil
 }
 
-// evictUserSession removes and closes a cached upstream session.
-func (broker *mcpBrokerImpl) evictUserSession(gatewaySessionID, serverName string) {
-	broker.closePoolEntry(userSessionKey(gatewaySessionID, serverName))
+// publishUserSession lets the router reuse this upstream session until JWT
+// expiry. closing the SDK client sends DELETE upstream, so broker idle
+// eviction must leave a published session open.
+func (broker *mcpBrokerImpl) publishUserSession(ctx context.Context, gatewaySessionID, serverName string, cached *cachedUserSession) {
+	if broker.sessionCache == nil || cached.session.ID() == "" {
+		return
+	}
+	cached.lifetimeMu.Lock()
+	defer cached.lifetimeMu.Unlock()
+	ttl := gatewaySessionTTL(gatewaySessionID)
+	if cached.closed || ttl <= 0 {
+		return
+	}
+	if _, err := broker.sessionCache.AddSession(ctx, gatewaySessionID, serverName, cached.session.ID(), ttl); err != nil {
+		broker.logger.Error("failed to cache user-specific session", "server", serverName, "error", err)
+		return
+	}
+	if cached.expiry == nil {
+		key := userSessionKey(gatewaySessionID, serverName)
+		cached.expiry = time.AfterFunc(ttl, func() {
+			broker.closeUserSession(key, cached)
+		})
+	}
 }
 
-// evictUserSessions removes and closes every pooled upstream session
-// belonging to the given gateway session. called when the session ends.
-func (broker *mcpBrokerImpl) evictUserSessions(gatewaySessionID string) {
+// evictUserSessions closes pooled upstream sessions for a gateway session.
+// closeShared is set on explicit DELETE to also close sessions used by routing.
+func (broker *mcpBrokerImpl) evictUserSessions(gatewaySessionID string, closeShared bool) {
 	prefix := gatewaySessionID + "/"
-	broker.userSessionPool.Range(func(key, _ any) bool {
+	broker.userSessionPool.Range(func(key, val any) bool {
 		if k, ok := key.(string); ok && strings.HasPrefix(k, prefix) {
-			broker.closePoolEntry(k)
+			cached := val.(*cachedUserSession)
+			if broker.removeUserSession(k, cached, closeShared) {
+				go broker.closePooledSession(cached)
+			}
 		}
 		return true
 	})
@@ -434,20 +450,36 @@ func (broker *mcpBrokerImpl) evictUserSessions(gatewaySessionID string) {
 // drainUserSessionPool closes every pooled upstream session. called on
 // broker shutdown.
 func (broker *mcpBrokerImpl) drainUserSessionPool() {
-	broker.userSessionPool.Range(func(key, _ any) bool {
+	broker.userSessionPool.Range(func(key, val any) bool {
 		if k, ok := key.(string); ok {
-			broker.closePoolEntry(k)
+			broker.closeUserSession(k, val.(*cachedUserSession))
 		}
 		return true
 	})
 }
 
-func (broker *mcpBrokerImpl) closePoolEntry(key string) {
-	if val, loaded := broker.userSessionPool.LoadAndDelete(key); loaded {
-		cached := val.(*cachedUserSession)
-		if err := cached.session.Close(); err != nil {
-			broker.logger.Debug("failed to close pooled user session", "error", err)
-		}
+func (broker *mcpBrokerImpl) removeUserSession(key string, cached *cachedUserSession, closeShared bool) bool {
+	cached.lifetimeMu.Lock()
+	defer cached.lifetimeMu.Unlock()
+	if (!closeShared && cached.expiry != nil) || !broker.userSessionPool.CompareAndDelete(key, cached) {
+		return false
+	}
+	cached.closed = true
+	if cached.expiry != nil {
+		cached.expiry.Stop()
+	}
+	return true
+}
+
+func (broker *mcpBrokerImpl) closeUserSession(key string, cached *cachedUserSession) {
+	if broker.removeUserSession(key, cached, true) {
+		broker.closePooledSession(cached)
+	}
+}
+
+func (broker *mcpBrokerImpl) closePooledSession(cached *cachedUserSession) {
+	if err := cached.session.Close(); err != nil {
+		broker.logger.Debug("failed to close pooled user session", "error", err)
 	}
 }
 

@@ -434,7 +434,7 @@ func seedUserSession(t *testing.T, b *mcpBrokerImpl, srv userSpecificServer, gwS
 	t.Helper()
 	sess, err := b.getOrCreateUserSession(context.Background(), srv, map[string]string{"Authorization": "Bearer u"}, gwSessionID)
 	require.NoError(t, err)
-	return sess
+	return sess.session
 }
 
 func poolSize(b *mcpBrokerImpl) int {
@@ -461,13 +461,63 @@ func TestUserSessionPool_EvictedOnGatewaySessionEnd(t *testing.T) {
 	seedUserSession(t, b, srv, "gw-b")
 	require.Equal(t, 2, poolSize(b))
 
-	b.onGatewaySessionEnd("gw-a")
+	b.onBrokerSessionClose("gw-a")
 
 	require.Equal(t, 1, poolSize(b))
 	_, stillA := b.userSessionPool.Load(userSessionKey("gw-a", srv.name))
 	require.False(t, stillA, "gw-a pool entry must be evicted on session end")
 	_, stillB := b.userSessionPool.Load(userSessionKey("gw-b", srv.name))
 	require.True(t, stillB, "gw-b pool entry must survive gw-a session end")
+}
+
+func TestUserSessionPool_SharedSessionSurvivesBrokerCloseUntilJWTExpiry(t *testing.T) {
+	const upstreamID = "upstream-session"
+	var initCount atomic.Int32
+	upstream := newTestMCPServer(&initCount, upstreamID)
+	t.Cleanup(upstream.Close)
+	srv := userSpecificServer{id: "ns/user-server", name: "user-server", url: upstream.URL, prefix: "us_"}
+
+	cache, err := session.NewCache()
+	require.NoError(t, err)
+	b := &mcpBrokerImpl{
+		logger:                   slog.Default(),
+		sessionCache:             cache,
+		userSpecificFetchTimeout: 10 * time.Second,
+	}
+	t.Cleanup(b.drainUserSessionPool)
+
+	// the pool reads exp from a session JWT that has already passed validation.
+	expiresAt := time.Now().Add(3 * time.Second).Truncate(time.Second)
+	payload := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, `{"exp":%d}`, expiresAt.Unix()))
+	sid := "eyJhbGciOiJIUzI1NiJ9." + payload + ".signature"
+	ctx := t.Context()
+	headers := map[string]string{"Authorization": "Bearer user-token"}
+	_, err = b.fetchToolsStateful(ctx, srv, headers, sid)
+	require.NoError(t, err)
+	key := userSessionKey(sid, srv.name)
+	entry, ok := b.userSessionPool.Load(key)
+	require.True(t, ok)
+
+	b.onBrokerSessionClose(sid)
+	sessions, err := cache.GetSession(ctx, sid)
+	require.NoError(t, err)
+	require.Equal(t, upstreamID, sessions[srv.name])
+	_, err = b.fetchToolsStateful(ctx, srv, headers, sid)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, initCount.Load(), "broker idle must leave the shared upstream session open")
+
+	closed := make(chan struct{})
+	go func() {
+		_ = entry.(*cachedUserSession).session.Wait()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		require.False(t, time.Now().Before(expiresAt), "upstream session closed before JWT expiry")
+	case <-time.After(5 * time.Second):
+		t.Fatal("JWT expiry did not close the upstream session")
+	}
+	require.Zero(t, poolSize(b))
 }
 
 // gateway session end must evict via the real SDK session lifecycle: when
@@ -581,7 +631,7 @@ func TestUserSessionPool_AuthHeaderStaysFresh(t *testing.T) {
 	// first fetch with token A
 	sessA, err := b.getOrCreateUserSession(ctx, srv, map[string]string{"Authorization": "Bearer token-a"}, "gw-1")
 	require.NoError(t, err)
-	_, err = sessA.ListTools(ctx, nil)
+	_, err = sessA.session.ListTools(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-a", lastAuth.Load())
 
@@ -592,7 +642,7 @@ func TestUserSessionPool_AuthHeaderStaysFresh(t *testing.T) {
 	require.Same(t, sessA, sessB, "session must be reused from the pool")
 	require.Equal(t, 1, int(initCount.Load()), "no reconnect on token refresh")
 
-	_, err = sessB.ListTools(ctx, nil)
+	_, err = sessB.session.ListTools(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-b", lastAuth.Load(), "refreshed token must reach the upstream")
 }

@@ -228,7 +228,7 @@ func (h *sessionResurrectionHandler) resurrect(r *http.Request, sid string) (*re
 		_ = ss.Wait()
 		e.stopTimer()
 		h.live.CompareAndDelete(sid, e)
-		h.broker.onGatewaySessionEnd(sid)
+		h.broker.onBrokerSessionClose(sid)
 	}()
 	h.broker.logger.Debug("gateway client session resurrected",
 		"gatewaySessionID", internaljwt.LogSafeSessionID(sid))

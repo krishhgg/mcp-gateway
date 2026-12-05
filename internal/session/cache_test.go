@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -15,6 +16,40 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestInMemoryCache_SessionTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := NewCache()
+		require.NoError(t, err)
+		ctx := t.Context()
+
+		_, err = cache.AddSession(ctx, "mapping-only", "server", "upstream-session", time.Minute)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetUserToken(ctx, "token-only", "server", "Bearer user-token", time.Minute))
+		require.NoError(t, cache.SetClientElicitation(ctx, "elicitation-only", time.Minute))
+
+		time.Sleep(time.Minute / 2)
+		require.NoError(t, cache.SetUserToken(ctx, "mapping-only", "server", "Bearer user-token", time.Minute))
+		time.Sleep(time.Minute / 2)
+		synctest.Wait()
+
+		sessions, err := cache.GetSession(ctx, "mapping-only")
+		require.NoError(t, err)
+		require.Equal(t, "upstream-session", sessions["server"], "the hash TTL was refreshed")
+		_, found, err := cache.GetUserToken(ctx, "token-only", "server")
+		require.NoError(t, err)
+		require.False(t, found)
+		elicits, err := cache.GetClientElicitation(ctx, "elicitation-only")
+		require.NoError(t, err)
+		require.False(t, elicits)
+
+		time.Sleep(time.Minute / 2)
+		synctest.Wait()
+		sessions, err = cache.GetSession(ctx, "mapping-only")
+		require.NoError(t, err)
+		require.Empty(t, sessions)
+	})
+}
 
 func TestInMemoryCache_AddSession(t *testing.T) {
 

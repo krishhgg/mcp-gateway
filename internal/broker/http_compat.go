@@ -397,6 +397,7 @@ func (h *compatHandler) serveDELETE(w http.ResponseWriter, r *http.Request) {
 	}
 	if sid != "" {
 		h.dropSession(r)
+		h.broker.evictUserSessions(sid, true)
 	}
 	w.WriteHeader(http.StatusOK)
 }

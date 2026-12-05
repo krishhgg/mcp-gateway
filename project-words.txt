@@ -389,6 +389,7 @@ structpb
 subosito
 subresource
 Syncer
+synctest
 testprefix
 testwithcoverage
 tidwall
